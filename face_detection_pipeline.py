@@ -1,81 +1,68 @@
 import base64
+import ipaddress
 import json
 import logging
+import os
+import socket
 from datetime import datetime
 from io import BytesIO
-from os import path, unlink, makedirs
+from os import path, makedirs
 from typing import List, Dict, Tuple, Union
+from urllib.parse import urljoin, urlparse
 
 import cv2
-import dlib
-import face_recognition
 import numpy as np
+import requests
+from flask import Flask, request, jsonify
 from PIL import Image
-from mtcnn import MTCNN
-from requests import get
 
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_PIXELS = 25_000_000
+MAX_REDIRECTS = 3
+
 
 def _calculate_face_metrics(faces: List[Dict]) -> List[Dict]:
-    """Calculate additional metrics for detected faces."""
     for i, face in enumerate(faces):
-        bbox = face['bbox']
-        x, y, w, h = bbox
-
-        # Calculate face area
+        x, y, w, h = face['bbox']
         face['area'] = w * h
-
-        # Calculate aspect ratio
         face['aspect_ratio'] = w / h if h > 0 else 1.0
-
-        # Calculate center point
         face['center'] = [x + w // 2, y + h // 2]
-
-        # Add unique face ID
-        face['face_id'] = f"AmiteshFD_{i}_{datetime.now().strftime( '%d/%m/%y_%H:%M:%S' )}"
+        face['face_id'] = f"AmiteshFD_{i}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
     return faces
 
 
 def _refine_bounding_boxes(faces: List[Dict]) -> List[Dict]:
-    """Refine bounding box coordinates."""
+    """Pad each box by 10% and keep its origin inside the image."""
     refined_faces = []
 
     for face in faces:
-        bbox = face['bbox']
-        x, y, w, h = bbox
-
-        # Ensure bounding box is within image bounds
+        x, y, w, h = face['bbox']
         x = max(0, x)
         y = max(0, y)
 
-        # Add some padding around the face
-        padding = 0.1
-        pad_w = int(w * padding)
-        pad_h = int(h * padding)
+        pad_w = int(w * 0.1)
+        pad_h = int(h * 0.1)
 
-        refined_bbox = [
+        refined_face = face.copy()
+        refined_face['bbox'] = [
             max(0, x - pad_w),
             max(0, y - pad_h),
             w + 2 * pad_w,
             h + 2 * pad_h
         ]
-
-        refined_face = face.copy()
-        refined_face['bbox'] = refined_bbox
         refined_faces.append(refined_face)
 
     return refined_faces
 
 
 def _detect_face_recognition(image: np.ndarray) -> List[Dict]:
-    """Detect faces using face_recognition library[60]."""
-    # Convert BGR to RGB
-    rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    import face_recognition
 
+    rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     face_locations = face_recognition.face_locations(rgb_image, model="hog")
 
     detected_faces = []
@@ -92,160 +79,109 @@ def _detect_face_recognition(image: np.ndarray) -> List[Dict]:
 
 
 def _apply_gamma_correction(image: np.ndarray, gamma: float = 1.0) -> np.ndarray:
-    """Apply gamma correction for illumination normalization[12]."""
     inv_gamma = 1.0 / gamma
     table = np.array([((i / 255.0) ** inv_gamma) * 255 for i in np.arange(0, 256)]).astype("uint8")
     return cv2.LUT(image, table)
 
 
+def _decode_image(data: bytes) -> np.ndarray:
+    """Decode encoded image bytes into a BGR array."""
+    image = Image.open(BytesIO(data))
+    if image.width * image.height > MAX_IMAGE_PIXELS:
+        raise ValueError("Image dimensions are too large")
+    return cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+
+def _check_public_url(image_url: str):
+    """Reject URLs that are not http(s) or that resolve to a private/loopback address."""
+    parsed = urlparse(image_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Only http and https image URLs are supported")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    for info in socket.getaddrinfo(parsed.hostname, port, proto=socket.IPPROTO_TCP):
+        if not ipaddress.ip_address(info[4][0]).is_global:
+            raise ValueError("Image URL must point to a public address")
+
+
 def capture_from_webcam(camera_index: int = 0) -> np.ndarray:
-    """
-    Capture frame from webcam.
+    cap = cv2.VideoCapture(camera_index)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open camera {camera_index}")
 
-    Args:
-        camera_index: Camera device index
+    ret, frame = cap.read()
+    cap.release()
 
-    Returns:
-        Captured frame as numpy array
-    """
-    try:
-        cap = cv2.VideoCapture(camera_index)
-        if not cap.isOpened():
-            raise RuntimeError(f"Could not open camera {camera_index}")
+    if not ret:
+        raise RuntimeError("Could not capture frame from camera")
 
-        ret, frame = cap.read()
-        cap.release()
-
-        if not ret:
-            raise RuntimeError("Could not capture frame from camera")
-
-        logger.info(f"Captured frame from camera {camera_index}")
-        return frame
-
-    except Exception as e:
-        logger.error(f"Error capturing from webcam: {e}")
-        raise
+    logger.info(f"Captured frame from camera {camera_index}")
+    return frame
 
 
 def load_image_from_url(image_url: str) -> np.ndarray:
-    """
-    Load image from URL.
+    # Redirects are followed by hand so every hop goes through the address check.
+    for _ in range(MAX_REDIRECTS + 1):
+        _check_public_url(image_url)
+        response = requests.get(image_url, timeout=10, stream=True, allow_redirects=False)
+        if not response.is_redirect:
+            break
+        image_url = urljoin(image_url, response.headers["Location"])
+        response.close()
+    else:
+        raise ValueError("Too many redirects")
 
-    Args:
-        image_url: URL of the image
-
-    Returns:
-        Loaded image as numpy array
-    """
-    try:
-        response = get(image_url, timeout=10)
+    with response:
         response.raise_for_status()
+        data = response.raw.read(MAX_IMAGE_BYTES + 1, decode_content=True)
 
-        image = Image.open(BytesIO(response.content))
-        image_array = np.array(image)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("Image is larger than the 10 MB limit")
 
-        # Convert RGB to BGR for OpenCV
-        if len(image_array.shape) == 3:
-            image_array = cv2.cvtColor(image_array, cv2.COLOR_RGB2BGR)
-
-        logger.info(f"Loaded image from URL: {image_url}")
-        return image_array
-
-    except Exception as e:
-        logger.error(f"Error loading image from URL: {e}")
-        raise
+    logger.info(f"Loaded image from URL: {image_url}")
+    return _decode_image(data)
 
 
 def load_image_from_base64(base64_string: str) -> np.ndarray:
-    """
-    Load image from base64 encoded string.
+    if base64_string.startswith('data:image'):
+        base64_string = base64_string.split(',', 1)[1]
 
-    Args:
-        base64_string: Base64 encoded image data
+    if len(base64_string) > MAX_IMAGE_BYTES * 4 // 3 + 4:
+        raise ValueError("Image is larger than the 10 MB limit")
 
-    Returns:
-        Loaded image as numpy array
-    """
-    try:
-        # Remove data URL prefix if present
-        if base64_string.startswith('data:image'):
-            base64_string = base64_string.split(',')[1]
-
-        image_data = base64.b64decode(base64_string)
-        image = Image.open(BytesIO(image_data))
-        image_array = np.array(image)
-
-        # Convert RGB to BGR for OpenCV
-        if len(image_array.shape) == 3:
-            image_array = cv2.cvtColor(image_array, cv2.COLOR_RGB2BGR)
-
-        logger.info("Loaded image from base64 string")
-        return image_array
-
-    except Exception as e:
-        logger.error(f"Error loading image from base64: {e}")
-        raise
+    image = _decode_image(base64.b64decode(base64_string))
+    logger.info("Loaded image from base64 string")
+    return image
 
 
 def load_image_from_file(image_path: str) -> np.ndarray:
-    """
-    Load image from file path.
+    if not path.exists(image_path):
+        raise FileNotFoundError(f"Image file not found: {image_path}")
 
-    Args:
-        image_path: Path to image file
+    image = cv2.imread(image_path)
+    if image is None:
+        raise ValueError(f"Could not load image from {image_path}")
 
-    Returns:
-        Loaded image as numpy array
-    """
-    try:
-        if not path.exists( image_path ):
-            raise FileNotFoundError(f"Image file not found: {image_path}")
-
-        image = cv2.imread( image_path )
-        if image is None:
-            raise ValueError(f"Could not load image from {image_path}")
-
-        logger.info(f"Loaded image from file: {image_path}")
-        return image
-
-    except Exception as e:
-        logger.error(f"Error loading image from file: {e}")
-        raise
+    logger.info(f"Loaded image from file: {image_path}")
+    return image
 
 
 def draw_detections(image: np.ndarray, faces: List[Dict]) -> np.ndarray:
-    """
-    Draw bounding boxes and labels on image.
-
-    Args:
-        image: Input image
-        faces: List of detected faces
-
-    Returns:
-        Image with drawn detections
-    """
+    """Return a copy of the image with boxes, scores and landmarks drawn on it."""
     try:
         result_image = image.copy()
 
         for face in faces:
-            bbox = face['bbox']
-            x, y, w, h = bbox
-            confidence = face['confidence']
+            x, y, w, h = face['bbox']
 
-            # Draw bounding box
-            var = cv2.rectangle ( result_image, (x, y), (x + w, y + h), (0, 255, 0), 2 )
-
-            # Draw confidence score
-            label = f"{confidence:.2f}"
-            cv2.putText(result_image, label, (x, y - 10),
+            cv2.rectangle(result_image, (x, y), (x + w, y + h), (0, 255, 0), 2)
+            cv2.putText(result_image, f"{face['confidence']:.2f}", (x, y - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
-            # Draw landmarks if available
-            if face.get('landmarks'):
-                landmarks = face['landmarks']
-                if isinstance(landmarks, dict):
-                    for point_name, (px, py) in landmarks.items():
-                        cv2.circle(result_image, (int(px), int(py)), 2, (255, 0, 0), -1)
+            landmarks = face.get('landmarks')
+            if isinstance(landmarks, dict):
+                for px, py in landmarks.values():
+                    cv2.circle(result_image, (int(px), int(py)), 2, (255, 0, 0), -1)
 
         logger.info(f"Drew detections for {len(faces)} faces")
         return result_image
@@ -255,117 +191,66 @@ def draw_detections(image: np.ndarray, faces: List[Dict]) -> np.ndarray:
         return image
 
 
-def _initialize_detectors(self: object) -> object:
-    pass
-
-
-# noinspection PyTypeChecker
 def save_results_to_file(results: Dict, output_path: str):
-    """Save detection results to JSON file."""
-    try:
-        with open(output_path, 'w') as f:
-            json.dump(results, f, indent=2)
-        logger.info(f"Results saved to {output_path}")
-    except Exception as e:
-        logger.error(f"Error saving results: {e}")
-        raise
+    with open(output_path, 'w') as f:
+        json.dump(results, f, indent=2)
+    logger.info(f"Results saved to {output_path}")
 
 
 class FaceDetectionPipeline:
     """
-    Complete face detection pipeline implementing:
-    1. Image Input (files, video frames, live streams)
-    2. Preprocessing (resize, normalize, rotate, color space conversion)
-    3. Face Detection (Haar, MTCNN, Dlib models)
-    4. Post-processing (NMS, confidence filtering, bounding box refinement)
-    5. Output API (REST endpoints with face coordinates, scores, landmarks)
+    Face detection in five steps: load the image, preprocess it, run the
+    chosen detector, filter/refine the boxes, and format the result.
     """
 
     def __init__(self,
                  detector_type: str = "opencv",
                  confidence_threshold: float = 0.5,
                  nms_threshold: float = 0.4,
-                 target_size: Tuple[int, int] = (640, 480)) -> object:
+                 target_size: Tuple[int, int] = (640, 480)):
         """
-        Initialize the face detection pipeline.
-
         Args:
-            detector_type: Type of detector ('opencv', 'mtcnn', 'dlib', 'face_recognition')
-            confidence_threshold: Minimum confidence score for face detection
+            detector_type: 'opencv', 'mtcnn', 'dlib' or 'face_recognition'
+            confidence_threshold: Minimum confidence score for a detection
             nms_threshold: Non-maximum suppression threshold
-            target_size: Target image size for processing
+            target_size: Images are scaled to fit this size before detection
         """
         self.detector_type = detector_type
         self.confidence_threshold = confidence_threshold
         self.nms_threshold = nms_threshold
         self.target_size = target_size
 
-        # Initialize detectors
-        # self._initialize_detectors ()
-        _initialize_detectors ( self )
-        """Initialize face detection models based on detector type."""
-        try:
-            if self.detector_type == "opencv":
-                # Load OpenCV Haar Cascade classifier[1][2]
-                haar_cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-                self.face_cascade = cv2.CascadeClassifier(haar_cascade_path)
-                logger.info("OpenCV Haar Cascade detector initialized")
+        # The optional detectors are imported here so the OpenCV one works
+        # without dlib or TensorFlow installed.
+        if detector_type == "opencv":
+            haar_cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+            self.face_cascade = cv2.CascadeClassifier(haar_cascade_path)
+        elif detector_type == "mtcnn":
+            from mtcnn import MTCNN
+            self.mtcnn_detector = MTCNN()
+        elif detector_type == "dlib":
+            import dlib
+            self.dlib_detector = dlib.get_frontal_face_detector()
+        elif detector_type == "face_recognition":
+            import face_recognition  # noqa: F401
+        else:
+            raise ValueError(f"Unsupported detector type: {detector_type}")
 
-            elif self.detector_type == "mtcnn":
-                # Initialize MTCNN detector[51][58][61]
-                self.mtcnn_detector = MTCNN()
-                logger.info("MTCNN detector initialized")
-
-            elif self.detector_type == "dlib":
-                # Initialize Dlib detector[3]
-                self.dlib_detector = dlib.get_frontal_face_detector()
-                logger.info("Dlib detector initialized")
-
-            elif self.detector_type == "face_recognition":
-                # Use face_recognition library[60]
-                logger.info("Face recognition library detector initialized")
-
-        except Exception as e:
-            logger.error(f"Error initializing detector: {e}")
-            raise
-
-    # ==================== STEP 1: IMAGE INPUT ====================
-
-    # ==================== STEP 2: PREPROCESSING ====================
+        logger.info(f"{detector_type} detector initialized")
 
     def preprocess_image(self, image: np.ndarray) -> Dict[str, np.ndarray]:
-        """
-        Apply preprocessing steps to input image[9][12][57].
-
-        Args:
-            image: Input image
-
-        Returns:
-            Dictionary containing original and processed images
-        """
+        """Resize, convert to grayscale, equalize, blur and gamma-correct the image."""
         try:
-            original_image = image.copy()
-            processed_image = image.copy()
-
-            # 1. Resize image while maintaining aspect ratio
-            processed_image = self._resize_image(processed_image)
-
-            # 2. Convert to grayscale for detection
+            processed_image = self._resize_image(image)
             gray_image = cv2.cvtColor(processed_image, cv2.COLOR_BGR2GRAY)
-
-            # 3. Apply histogram equalization for better contrast[9][12]
             equalized_image = cv2.equalizeHist(gray_image)
-
-            # 4. Apply Gaussian blur for noise reduction[12]
             blurred_image = cv2.GaussianBlur(equalized_image, (3, 3), 0)
-
-            # 5. Gamma correction for illumination normalization[12]
             gamma_corrected = _apply_gamma_correction(blurred_image, gamma=0.8)
 
             logger.info("Image preprocessing completed")
 
             return {
-                'original': original_image,
+                'original': image.copy(),
                 'processed': processed_image,
                 'gray': gray_image,
                 'equalized': equalized_image,
@@ -377,50 +262,26 @@ class FaceDetectionPipeline:
             raise
 
     def _resize_image(self, image: np.ndarray) -> np.ndarray:
-        """Resize image to target size while maintaining aspect ratio[9]."""
         h, w = image.shape[:2]
         target_w, target_h = self.target_size
-
-        # Calculate scaling factor
         scale = min(target_w / w, target_h / h)
 
-        # Calculate new dimensions
-        new_w = int(w * scale)
-        new_h = int(h * scale)
-
-        # Resize image
-        resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-        return resized
-
-    # ==================== STEP 3: FACE DETECTION ====================
+        return cv2.resize(image, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 
     def detect_faces(self, image: np.ndarray) -> List[Dict]:
-        """
-        Detect faces using the specified detector.
-
-        Args:
-            image: Input image (can be color or grayscale)
-
-        Returns:
-            List of detected faces with bounding boxes and confidence scores
-        """
+        """Run the configured detector. Boxes are relative to the resized image."""
         try:
-            # Preprocess image
             processed_images = self.preprocess_image(image)
             detection_image = processed_images['final']
 
-            # Detect faces based on detector type
             if self.detector_type == "opencv":
-                faces = self._detect_opencv_haar(detection_image, processed_images['processed'])
+                faces = self._detect_opencv_haar(detection_image)
             elif self.detector_type == "mtcnn":
                 faces = self._detect_mtcnn(processed_images['processed'])
             elif self.detector_type == "dlib":
-                faces = self._detect_dlib(detection_image, processed_images['processed'])
-            elif self.detector_type == "face_recognition":
-                faces = _detect_face_recognition(processed_images['processed'])
+                faces = self._detect_dlib(detection_image)
             else:
-                raise ValueError(f"Unsupported detector type: {self.detector_type}")
+                faces = _detect_face_recognition(processed_images['processed'])
 
             logger.info(f"Detected {len(faces)} faces using {self.detector_type}")
             return faces
@@ -429,8 +290,7 @@ class FaceDetectionPipeline:
             logger.error(f"Error in face detection: {e}")
             raise
 
-    def _detect_opencv_haar(self, gray_image: np.ndarray, color_image: np.ndarray) -> List[Dict]:
-        """Detect faces using OpenCV Haar Cascade[1][2][5]."""
+    def _detect_opencv_haar(self, gray_image: np.ndarray) -> List[Dict]:
         faces = self.face_cascade.detectMultiScale(
             gray_image,
             scaleFactor=1.1,
@@ -451,10 +311,7 @@ class FaceDetectionPipeline:
         return detected_faces
 
     def _detect_mtcnn(self, image: np.ndarray) -> List[Dict]:
-        """Detect faces using MTCNN[51][58][61]."""
-        # Convert BGR to RGB for MTCNN
         rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
         results = self.mtcnn_detector.detect_faces(rgb_image)
 
         detected_faces = []
@@ -470,8 +327,7 @@ class FaceDetectionPipeline:
 
         return detected_faces
 
-    def _detect_dlib(self, gray_image: np.ndarray, color_image: np.ndarray) -> List[Dict]:
-        """Detect faces using Dlib[3]."""
+    def _detect_dlib(self, gray_image: np.ndarray) -> List[Dict]:
         faces = self.dlib_detector(gray_image, 1)
 
         detected_faces = []
@@ -486,32 +342,15 @@ class FaceDetectionPipeline:
 
         return detected_faces
 
-    # ==================== STEP 4: POST-PROCESSING ====================
-
     def post_process_detections(self, faces: List[Dict]) -> List[Dict]:
-        """
-        Apply post-processing to refine detections[29][32][35].
-
-        Args:
-            faces: List of detected faces
-
-        Returns:
-            List of refined face detections
-        """
+        """Filter by confidence, drop overlapping boxes, then pad and annotate the rest."""
         try:
             if not faces:
                 return faces
 
-            # 1. Filter by confidence threshold
             filtered_faces = self._filter_by_confidence(faces)
-
-            # 2. Apply Non-Maximum Suppression to remove duplicates
             nms_faces = self._apply_nms(filtered_faces)
-
-            # 3. Refine bounding boxes
             refined_faces = _refine_bounding_boxes(nms_faces)
-
-            # 4. Calculate additional metrics
             final_faces = _calculate_face_metrics(refined_faces)
 
             logger.info(f"Post-processing completed: {len(faces)} -> {len(final_faces)} faces")
@@ -522,24 +361,15 @@ class FaceDetectionPipeline:
             raise
 
     def _filter_by_confidence(self, faces: List[Dict]) -> List[Dict]:
-        """Filter faces by confidence threshold[31][34]."""
         return [face for face in faces if face['confidence'] >= self.confidence_threshold]
 
     def _apply_nms(self, faces: List[Dict]) -> List[Dict]:
-        """Apply Non-Maximum Suppression to remove overlapping detections[32][35]."""
         if len(faces) <= 1:
             return faces
 
-        # Convert to format expected by cv2.dnn.NMSBoxes
-        boxes = []
-        confidences = []
+        boxes = [face['bbox'] for face in faces]
+        confidences = [face['confidence'] for face in faces]
 
-        for face in faces:
-            bbox = face['bbox']
-            boxes.append([bbox[0], bbox[1], bbox[2], bbox[3]])
-            confidences.append(face['confidence'])
-
-        # Apply NMS
         indices = cv2.dnn.NMSBoxes(
             boxes,
             confidences,
@@ -547,29 +377,13 @@ class FaceDetectionPipeline:
             self.nms_threshold
         )
 
-        # Return filtered faces
-        if len(indices) > 0:
-            indices = indices.flatten()
-            return [faces[i] for i in indices]
-        else:
+        if len(indices) == 0:
             return []
-
-    # ==================== STEP 5: OUTPUT API ====================
+        return [faces[i] for i in np.array(indices).flatten()]
 
     def format_detection_results(self, faces: List[Dict],
                                  include_landmarks: bool = True,
                                  include_metadata: bool = True) -> Dict:
-        """
-        Format detection results for API output[30][33][36].
-
-        Args:
-            faces: List of detected faces
-            include_landmarks: Whether to include facial landmarks
-            include_metadata: Whether to include metadata
-
-        Returns:
-            Formatted results dictionary
-        """
         try:
             results = {
                 'status': 'success',
@@ -591,11 +405,9 @@ class FaceDetectionPipeline:
                     'detector_used': face.get('detector', self.detector_type)
                 }
 
-                # Add landmarks if available and requested
                 if include_landmarks and face.get('landmarks'):
                     face_result['landmarks'] = face['landmarks']
 
-                # Add metadata if requested
                 if include_metadata:
                     face_result['metadata'] = {
                         'area': face.get('area', 0),
@@ -618,26 +430,24 @@ class FaceDetectionPipeline:
                 'faces': []
             }
 
-    # ==================== MAIN PIPELINE METHOD ====================
-
-    def process_image(self, input_source: Union[str, np.ndarray],
+    def process_image(self, input_source: Union[str, int, np.ndarray],
                       input_type: str = "file",
                       save_output: bool = False,
                       output_dir: str = "output") -> Dict:
         """
-        Complete face detection pipeline.
+        Run the whole pipeline on one image.
 
         Args:
-            input_source: Image file path, URL, base64 string, or numpy array
-            input_type: Type of input ("file", "url", "base64", "array", "webcam")
-            save_output: Whether to save output images and results
-            output_dir: Directory to save outputs
+            input_source: File path, URL, base64 string, camera index or numpy array
+            input_type: "file", "url", "base64", "array" or "webcam"
+            save_output: Write the JSON result and an annotated image to output_dir
+            output_dir: Directory for saved outputs
 
         Returns:
-            Detection results dictionary
+            Detection results. Failures come back as {'status': 'error', ...}
+            instead of raising.
         """
         try:
-            # Step 1: Load image based on input type
             if input_type == "file":
                 image = load_image_from_file(input_source)
             elif input_type == "url":
@@ -651,27 +461,19 @@ class FaceDetectionPipeline:
             else:
                 raise ValueError(f"Unsupported input type: {input_type}")
 
-            # Step 2 & 3: Detect faces (includes preprocessing)
             detected_faces = self.detect_faces(image)
-
-            # Step 4: Post-process detections
             processed_faces = self.post_process_detections(detected_faces)
-
-            # Step 5: Format results
             results = self.format_detection_results(processed_faces)
 
-            # Optional: Save outputs
             if save_output:
-                makedirs ( output_dir, exist_ok=True )
+                makedirs(output_dir, exist_ok=True)
 
-                # Save results JSON
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                json_path = path.join( output_dir, f"detection_results_{timestamp}.json" )
+                json_path = path.join(output_dir, f"detection_results_{timestamp}.json")
                 save_results_to_file(results, json_path)
 
-                # Save annotated image
                 annotated_image = draw_detections(image, processed_faces)
-                img_path = path.join( output_dir, f"annotated_image_{timestamp}.jpg" )
+                img_path = path.join(output_dir, f"annotated_image_{timestamp}.jpg")
                 cv2.imwrite(img_path, annotated_image)
 
                 results['output_files'] = {
@@ -692,110 +494,66 @@ class FaceDetectionPipeline:
             }
 
 
-# ==================== REST API WRAPPER ====================
-
-from flask import Flask, request, jsonify
-import tempfile
-
-
 class FaceDetectionAPI:
-    """REST API wrapper for face detection pipeline[30][33][36]."""
+    """Flask wrapper around a FaceDetectionPipeline."""
 
     def __init__(self, pipeline: FaceDetectionPipeline):
         self.app = Flask(__name__)
+        # A 10 MB image is about 13.4 MB once base64-encoded in a JSON body.
+        self.app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
         self.pipeline = pipeline
         self._setup_routes()
 
     def _setup_routes(self):
-        """Setup API routes."""
 
         @self.app.route('/api/detect', methods=['POST'])
         def detect_faces():
-            """Face detection endpoint."""
-            try:
-                data = request.get_json()
+            data = request.get_json(silent=True) or {}
+            image_url = data.get('image_url')
+            image_base64 = data.get('image_base64')
 
-                if 'image_url' in data:
-                    results = self.pipeline.process_image(data['image_url'], input_type="url")
-                elif 'image_base64' in data:
-                    results = self.pipeline.process_image(data['image_base64'], input_type="base64")
-                else:
-                    return jsonify({'error': 'No image data provided'}), 400
+            if isinstance(image_url, str) and image_url:
+                results = self.pipeline.process_image(image_url, input_type="url")
+            elif isinstance(image_base64, str) and image_base64:
+                results = self.pipeline.process_image(image_base64, input_type="base64")
+            else:
+                return jsonify({'error': 'No image data provided'}), 400
 
-                return jsonify(results)
-
-            except Exception as e:
-                return jsonify({'error': str(e)}), 500
+            return jsonify(results)
 
         @self.app.route('/api/detect/upload', methods=['POST'])
         def upload_and_detect():
-            """File upload and detection endpoint."""
+            file = request.files.get('file')
+            if file is None or file.filename == '':
+                return jsonify({'error': 'No file provided'}), 400
+
+            data = file.read(MAX_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMAGE_BYTES:
+                return jsonify({'error': 'Image is larger than the 10 MB limit'}), 413
+
             try:
-                if 'file' not in request.files:
-                    return jsonify({'error': 'No file provided'}), 400
+                image = _decode_image(data)
+            except (OSError, ValueError):
+                return jsonify({'error': 'File is not a supported image'}), 400
 
-                file = request.files['file']
-                if file.filename == '':
-                    return jsonify({'error': 'No file selected'}), 400
-
-                # Save uploaded file temporarily
-                with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp_file:
-                    file.save(tmp_file.name)
-                    results = self.pipeline.process_image(tmp_file.name, input_type="file")
-
-                # Clean up temporary file
-                unlink ( tmp_file.name )
-
-                return jsonify(results)
-
-            except Exception as e:
-                return jsonify({'error': str(e)}), 500
+            return jsonify(self.pipeline.process_image(image, input_type="array"))
 
         @self.app.route('/api/health', methods=['GET'])
         def health_check():
-            """Health check endpoint."""
             return jsonify({
                 'status': 'healthy',
                 'detector_type': self.pipeline.detector_type,
                 'timestamp': datetime.now().isoformat()
             })
 
-    def run(self, host='0.0.0.0', port=5000, debug=False):
-        """Run the API server."""
+    def run(self, host='127.0.0.1', port=5000, debug=False):
         self.app.run(host=host, port=port, debug=debug)
 
 
-# ==================== USAGE EXAMPLES ====================
+def main():
+    api = FaceDetectionAPI(FaceDetectionPipeline(detector_type="opencv"))
+    api.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")))
 
-def main() -> object:
-    """Example usage of the face detection pipeline."""
-
-    # Initialize pipeline with different detectors
-    pipeline_opencv = FaceDetectionPipeline(detector_type="opencv", confidence_threshold=0.5)
-    pipeline_mtcnn = FaceDetectionPipeline(detector_type="mtcnn", confidence_threshold=0.9)
-
-    # Example 1: Process image from file
-    print("=== Processing image from file ===")
-    results = pipeline_opencv.process_image("test_image.jpg", input_type="file", save_output=True)
-    print(f"Detected {results['face_count']} faces")
-
-    # Example 2: Process image from URL
-    print("\n=== Processing image from URL ===")
-    image_url = "https://amiteshmaurya.com/images/amitesh-maurya-july25.jpg"
-    results = pipeline_mtcnn.process_image(image_url, input_type="url")
-    print(json.dumps(results, indent=2))
-
-    # Example 3: Process webcam capture
-    print("\n=== Processing webcam capture ===")
-    results = pipeline_opencv.process_image(0, input_type="webcam", save_output=True)
-    print(f"Detected {results['face_count']} faces from webcam")
-
-    # Example 4: Start REST API server
-    print("\n=== Starting REST API server ===")
-    api = FaceDetectionAPI(pipeline_opencv)
-    print("API server starting on http://localhost:5000")
-    api.run(port=5000, debug=True)  # comment to not run server
 
 if __name__ == "__main__":
     main()
-
